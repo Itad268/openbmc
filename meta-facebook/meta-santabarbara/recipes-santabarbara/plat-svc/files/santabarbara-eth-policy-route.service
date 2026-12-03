@@ -1,0 +1,14 @@
+[Unit]
+Description=Santabarbara eth0/eth1 source-based policy routing (IPv4/IPv6)
+Wants=systemd-networkd.service
+After=systemd-networkd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/plat-svc/santabarbara-eth-policy-route
+Restart=always
+RestartSec=5
+SyslogIdentifier=Santabarbara Eth Policy Route
+
+[Install]
+WantedBy=multi-user.target

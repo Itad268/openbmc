@@ -1,0 +1,117 @@
+#!/bin/bash
+#
+# Source-based policy routing for eth0/eth1 (IPv4/IPv6): traffic sourced
+# from an interface address leaves through that interface. Each interface
+# uses the routing table of the same name (rt_tables.d/santabarbara.conf).
+
+INTERFACES=(eth0 eth1)
+declare -A RULE_PRIORITY=([eth0]=200 [eth1]=201)
+OWN_TABLES_REGEX="table (eth0|eth1)"
+
+clear_table()
+{
+    local fam=$1 table=$2
+    while ip "$fam" rule del table "$table" 2>/dev/null; do :; done
+    ip "$fam" route flush table "$table" 2>/dev/null
+}
+
+copy_iface_routes()
+{
+    local fam=$1 ifc=$2
+    local route multipath_dst=""
+
+    # shellcheck disable=SC2086
+    while read -r route; do
+        case $route in
+            nexthop*" dev $ifc "*|nexthop*" dev $ifc")
+                [[ $route =~ via\ ([^ ]+) ]] &&
+                    ip "$fam" route add "$multipath_dst" \
+                        via "${BASH_REMATCH[1]}" dev "$ifc" table "$ifc"
+                ;;
+            nexthop*)
+                ;;
+            *" dev $ifc "*|*" dev $ifc")
+                multipath_dst=""
+                ip "$fam" route add $route table "$ifc"
+                ;;
+            *" dev "*)
+                multipath_dst=""
+                ;;
+            *)
+                # Multipath route header; its nexthop lines follow.
+                multipath_dst=${route%% *}
+                ;;
+        esac
+    done < <(ip "$fam" route show table main |
+                 sed -E 's/ (expires|nhid) [^ ]+| linkdown| dead//g')
+}
+
+add_source_rules()
+{
+    local fam=$1 ifc=$2
+    local addr
+
+    for addr in $(ip "$fam" -o addr show dev "$ifc" scope global |
+                      awk '{ sub(/\/.*/, "", $4); print $4 }'); do
+        ip "$fam" rule add from "$addr" table "$ifc" \
+            priority "${RULE_PRIORITY[$ifc]}"
+    done
+}
+
+sync_iface()
+{
+    local fam=$1 ifc=$2
+
+    clear_table "$fam" "$ifc"
+    [ -d "/sys/class/net/$ifc" ] || return 0
+    copy_iface_routes "$fam" "$ifc"
+    add_source_rules "$fam" "$ifc"
+}
+
+sync_all()
+{
+    local ifc
+    for ifc in "${INTERFACES[@]}"; do
+        sync_iface -4 "$ifc"
+        sync_iface -6 "$ifc"
+    done
+}
+
+drain_pending_events()
+{
+    while read -r -t 1 _; do :; done
+}
+
+# Lifetimes are dropped: RA refreshes them every few seconds without any
+# real change to the addresses or routes.
+main_table_state()
+{
+    {
+        ip -4 route show table main
+        ip -6 route show table main
+        ip -4 -o addr show scope global
+        ip -6 -o addr show scope global
+    } | sed -E 's/ (expires|nhid|valid_lft|preferred_lft) [^ ]+//g'
+}
+
+main()
+{
+    local event state last_state
+
+    sync_all
+    last_state=$(main_table_state)
+
+    ip monitor address route | while read -r event; do
+        [[ $event =~ $OWN_TABLES_REGEX ]] && continue
+        drain_pending_events
+
+        state=$(main_table_state)
+        [ "$state" = "$last_state" ] && continue
+        sync_all
+        last_state=$state
+    done
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main
+fi
